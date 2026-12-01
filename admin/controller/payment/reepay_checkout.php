@@ -40,6 +40,7 @@ class ReepayCheckout extends \Opencart\System\Engine\Controller {
             'payment_reepay_checkout_order_status_settled_id',
             'payment_reepay_checkout_order_status_cancelled_id',
             'payment_reepay_checkout_order_status_refunded_id',
+            'payment_reepay_checkout_order_status_mismatch_id',
             'payment_reepay_checkout_private_key_live',
             'payment_reepay_checkout_private_key_test',
             'payment_reepay_checkout_checkout_type',
@@ -53,6 +54,12 @@ class ReepayCheckout extends \Opencart\System\Engine\Controller {
 
         foreach ($fields as $field) {
             $data[$field] = $this->request->post[$field] ?? $this->config->get($field);
+        }
+
+        // Not saved yet (shops upgraded from 1.4): preselect the store's fraud status, which the
+        // catalog also falls back to.
+        if (!$data['payment_reepay_checkout_order_status_mismatch_id']) {
+            $data['payment_reepay_checkout_order_status_mismatch_id'] = $this->config->get('config_fraud_status_id');
         }
 
         $this->load->model('localisation/geo_zone');
@@ -116,6 +123,10 @@ class ReepayCheckout extends \Opencart\System\Engine\Controller {
 
         if (!$this->user->hasPermission('modify', 'extension/frisbii/payment/reepay_checkout')) {
             $json['error']['warning'] = $this->language->get('error_permission');
+        } elseif ($this->isPaidStatus((int)($this->request->post['payment_reepay_checkout_order_status_mismatch_id'] ?? 0))) {
+            // The catalog never uses a paid status for a payment mismatch (it falls back to the
+            // fraud status), so saving one would silently not do what the merchant chose.
+            $json['error']['warning'] = $this->language->get('error_order_status_mismatch');
         } else {
             // Fix #2: invalidate cached webhook secret when the API key changes
             $old_live = trim((string)$this->config->get('payment_reepay_checkout_private_key_live'));
@@ -182,6 +193,8 @@ class ReepayCheckout extends \Opencart\System\Engine\Controller {
         }
 
         $data = $result_decoded['body'];
+
+        $data['payment_mismatch'] = $this->getPaymentMismatch((int)$handle, $data);
 
         array_walk($data['transactions'], function (&$item) {
             $item['amount'] = $this->formatAmount($item['amount']);
@@ -336,6 +349,73 @@ class ReepayCheckout extends \Opencart\System\Engine\Controller {
 
     protected function getOrderPaymentCustomField(string $order_id): object {
         return $this->db->query("SELECT `payment_custom_field` FROM `" . DB_PREFIX . "order` WHERE order_id = '" . (int)$order_id . "'");
+    }
+
+    /**
+     * Warning text when the Frisbii invoice, or the paid amount stored at confirmation, differs from
+     * the order total or currency (OCF-01); '' when they match. Uses the same calculation as the
+     * catalog (order total in the order currency, in minor units).
+     */
+    protected function getPaymentMismatch(int $order_id, array $invoice): string {
+        $this->load->model('sale/order');
+        $order_info = $this->model_sale_order->getOrder($order_id);
+
+        if (empty($order_info) || !is_int($invoice['amount'] ?? null) || !is_string($invoice['currency'] ?? null)) {
+            return '';
+        }
+
+        $order_currency = (string)$order_info['currency_code'];
+        $formatted      = $this->currency->format((float)$order_info['total'], $order_currency, (float)$order_info['currency_value'], false);
+
+        if (!is_numeric($formatted)) {
+            return '';
+        }
+
+        $order_amount = (int)(string)((float)$formatted * 100);
+
+        $paid = [[$invoice['amount'], $invoice['currency']]];
+
+        $res   = $this->getOrderPaymentCustomField((string)$order_id);
+        $field = json_decode($res->row['payment_custom_field'] ?? '', true);
+
+        if (is_array($field) && is_int($field['paid_amount'] ?? null) && is_string($field['paid_currency'] ?? null)) {
+            $paid[] = [$field['paid_amount'], $field['paid_currency']];
+        }
+
+        $text = $this->language->get('text_payment_mismatch');
+
+        // en-gb only and no fallback language in OpenCart: keep the warning readable in other languages.
+        if ($text === 'text_payment_mismatch') {
+            $text = 'Payment mismatch: Frisbii invoice %s, order total %s. Do not ship this order before you have checked the payment.';
+        }
+
+        foreach ($paid as [$amount, $currency]) {
+            if ($amount !== $order_amount || strtoupper($currency) !== strtoupper($order_currency)) {
+                return sprintf(
+                    $text,
+                    number_format($amount / 100, 2) . ' ' . strtoupper($currency),
+                    number_format($order_amount / 100, 2) . ' ' . $order_currency
+                );
+            }
+        }
+
+        return '';
+    }
+
+    // Same list as the catalog's getMismatchStatusId(), taken from the posted form where it sets them.
+    protected function isPaidStatus(int $status_id): bool {
+        $post = $this->request->post;
+        $paid = array_map('intval', array_merge(
+            (array)$this->config->get('config_processing_status'),
+            (array)$this->config->get('config_complete_status'),
+            [
+                $post['payment_reepay_checkout_order_status_id'] ?? 0,
+                $post['payment_reepay_checkout_order_status_authorized_id'] ?? 0,
+                $post['payment_reepay_checkout_order_status_settled_id'] ?? 0,
+            ]
+        ));
+
+        return $status_id > 0 && in_array($status_id, $paid, true);
     }
 
     protected function formatAmount(int $amount): string {

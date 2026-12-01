@@ -1,3 +1,6 @@
+{% if payment_mismatch %}
+  <div class="alert alert-danger"><i class="fa-solid fa-circle-exclamation"></i> {{ payment_mismatch|escape }}</div>
+{% endif %}
 <div class="table-responsive">
   <table class="table table-bordered">
     <thead>
