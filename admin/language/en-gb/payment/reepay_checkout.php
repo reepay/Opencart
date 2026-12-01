@@ -59,3 +59,9 @@ $_['entry_order_status_authorized'] = 'Order Status — Authorized';
 $_['entry_order_status_settled']    = 'Order Status — Settled';
 $_['entry_order_status_cancelled']  = 'Order Status — Cancelled';
 $_['entry_order_status_refunded']   = 'Order Status — Refunded';
+$_['entry_order_status_mismatch']   = 'Order status for payment mismatch';
+$_['error_order_status_mismatch']   = 'Order status for payment mismatch must not be a status that means the order is paid (processing, complete, authorized or settled status).';
+$_['help_order_status_mismatch']    ='Used when an order changed while its Frisbii payment was confirmed, so the paid amount does not match the order. Do not choose a status that means the order is paid.';
+
+// Order panel — payment does not match the order (invoice amount, order total)
+$_['text_payment_mismatch'] = 'Payment mismatch: Frisbii invoice %s, order total %s. Do not ship this order before you have checked the payment.';

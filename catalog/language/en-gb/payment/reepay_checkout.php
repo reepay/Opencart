@@ -18,3 +18,6 @@ $_['text_title_reepay_klarna']           = 'Frisbii Payments Klarna';
 // Checkout template
 $_['button_confirm'] = 'Confirm Order';
 $_['text_loading']   = 'Loading...';
+
+// Order history note when the order changed while its payment was confirmed (expected, paid)
+$_['text_payment_mismatch_note'] = 'Frisbii payment does not match the order: expected %s, paid %s. Do not ship this order before you have checked the payment.';

@@ -99,15 +99,25 @@ class ReepayCheckout extends \Opencart\System\Engine\Controller {
             $order_info = $this->model_checkout_order->getOrder($order_id);
             $current_status_id = (int)($order_info['order_status_id'] ?? 0);
 
-            // Stored even when the webhook confirmed the order first: the handle was verified above
-            // as an authorized/settled invoice for this order and amount. The payment webhook stores
-            // it as well, which covers a lock timeout here.
-            $model->rememberInvoiceHandle($order_id, $invoice);
-
             if ($current_status_id > 0) {
+                // Stored even when the webhook confirmed the order first: the handle was verified
+                // above as an authorized/settled invoice for this order and amount, and an order with
+                // a status is no longer rewritten. The payment webhook stores it as well, which
+                // covers a lock timeout here.
+                $model->rememberInvoiceHandle($order_id, $invoice);
                 $model->logAlways('accept(): order ' . $order_id . ' already has status ' . $current_status_id . ', status not changed');
             } else {
-                $this->model_checkout_order->addHistory($order_id, (int)$this->config->get('payment_reepay_checkout_order_status_id'));
+                // The amount check above used the order as it was before the API call; the checkout
+                // may have rewritten it since. confirmOrderPayment() checks the order again directly
+                // before and after giving it the paid status (OCF-01).
+                $payment = $model->confirmOrderPayment($order_id, $result['body'], (int)$this->config->get('payment_reepay_checkout_order_status_id'));
+
+                if ($payment === \Opencart\Catalog\Model\Extension\Frisbii\Payment\ReepayCheckout::PAYMENT_REJECTED) {
+                    $this->response->redirect($this->url->link('checkout/checkout', '', true));
+                    return;
+                }
+
+                $model->rememberInvoiceHandle($order_id, $invoice);
             }
         } finally {
             $model->releaseOrderLock($order_id);

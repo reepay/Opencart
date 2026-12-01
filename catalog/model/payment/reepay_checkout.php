@@ -35,6 +35,11 @@ class ReepayCheckout extends \Opencart\System\Engine\Model {
     const WEBHOOK_IGNORED   = 'ignored';   // duplicate, unhandled type or rejected     -> 200
     const WEBHOOK_RETRY     = 'retry';     // could not be decided now, Frisbii retries -> 503
 
+    // Result of confirmOrderPayment().
+    const PAYMENT_CONFIRMED = 'confirmed'; // order has the paid status
+    const PAYMENT_REJECTED  = 'rejected';  // invoice does not match the order, nothing changed
+    const PAYMENT_MISMATCH  = 'mismatch';  // order changed during the confirmation, moved to the mismatch status
+
     // Result of confirming a webhook against the invoice in the Frisbii API.
     private const INVOICE_CONFIRMED     = 'confirmed';
     private const INVOICE_REJECTED      = 'rejected';
@@ -445,7 +450,8 @@ class ReepayCheckout extends \Opencart\System\Engine\Model {
      * A failed lookup (cURL error, non-success status, undecodable body) is reported separately
      * from a real mismatch, so the caller can ask Frisbii to retry instead of dropping the event.
      */
-    private function confirmWebhookInvoice(array $order_info, string $handle, string $event, array $allowed_states, bool $check_amount, bool $require_refund): string {
+    private function confirmWebhookInvoice(array $order_info, string $handle, string $event, array $allowed_states, bool $check_amount, bool $require_refund, ?array &$invoice = null): string {
+        $invoice  = null;
         $order_id = (int)$order_info['order_id'];
         $result   = $this->getInvoice($handle);
         $body     = is_array($result) ? ($result['body'] ?? null) : null;
@@ -474,6 +480,9 @@ class ReepayCheckout extends \Opencart\System\Engine\Model {
         if ($check_amount && !$this->invoiceMatchesOrder($order_info, $body)) {
             return self::INVOICE_REJECTED;
         }
+
+        // Handed back so the caller can compare it again with the order it is about to change.
+        $invoice = $body;
 
         return self::INVOICE_CONFIRMED;
     }
@@ -819,7 +828,8 @@ class ReepayCheckout extends \Opencart\System\Engine\Model {
                 return self::WEBHOOK_IGNORED;
             }
 
-            $confirmation = $this->confirmWebhookInvoice($order_info, $handle, $event, $allowed_states, $check_amount, $require_refund);
+            $invoice      = null;
+            $confirmation = $this->confirmWebhookInvoice($order_info, $handle, $event, $allowed_states, $check_amount, $require_refund, $invoice);
 
             if ($confirmation === self::INVOICE_LOOKUP_FAILED) {
                 return self::WEBHOOK_RETRY;
@@ -829,10 +839,18 @@ class ReepayCheckout extends \Opencart\System\Engine\Model {
                 return self::WEBHOOK_IGNORED;
             }
 
+            $is_payment_event = in_array($event, ['invoice_authorized', 'invoice_settled'], true);
+            // An order without a status can still be rewritten by the core checkout while the API
+            // call above ran, so it is confirmed through confirmOrderPayment() (OCF-01). An order
+            // that already has a status is no longer rewritten; its status only moves on (e.g.
+            // authorized -> settled after a capture) as before.
+            $first_confirmation = $is_payment_event && (int)($order_info['order_status_id'] ?? 0) === 0;
+
             // The webhook can confirm the order before the customer returns to accept(), so the
             // paid invoice handle is stored here too. Only for payment events: a cancelled or
             // refunded older invoice must not replace the handle of the invoice that was paid.
-            if (in_array($event, ['invoice_authorized', 'invoice_settled'], true)) {
+            // On a first confirmation it is stored once the order was found to match (below).
+            if ($is_payment_event && !$first_confirmation) {
                 $this->rememberInvoiceHandle($order_id, $handle);
             }
 
@@ -849,6 +867,20 @@ class ReepayCheckout extends \Opencart\System\Engine\Model {
                 }
 
                 $status_id = (int)$this->config->get('payment_reepay_checkout_order_status_id');
+            }
+
+            if ($first_confirmation) {
+                $payment = $this->confirmOrderPayment($order_id, $invoice, $status_id, $note);
+
+                if ($payment === self::PAYMENT_REJECTED) {
+                    return self::WEBHOOK_IGNORED;
+                }
+
+                $this->rememberInvoiceHandle($order_id, $handle);
+                $this->webhook_changed_order_id = $order_id;
+                $this->log('Frisbii webhook ' . $event . ': order ' . $order_id . ' → ' . ($payment === self::PAYMENT_CONFIRMED ? 'status ' . $status_id : 'payment mismatch'));
+
+                return self::WEBHOOK_PROCESSED;
             }
 
             $this->model_checkout_order->addHistory($order_id, $status_id, $note, false);
@@ -894,6 +926,114 @@ class ReepayCheckout extends \Opencart\System\Engine\Model {
         }
 
         $this->mergePaymentField($order_id, ['invoice_id' => $handle]);
+    }
+
+    /**
+     * Gives an unconfirmed order its paid status, but only for the order exactly as it is saved at
+     * that moment (OCF-01). Until an order has a status, the core checkout rewrites it (products and
+     * totals) from the session cart, and it does not use the plugin's order lock, so the copy the
+     * caller compared before its API call may already be outdated.
+     *
+     * The caller holds the order lock and has checked the invoice handle and state. Steps:
+     *  1. read the order and compare it with the invoice: no match = nothing changed (REJECTED);
+     *  2. addHistory() with the paid status;
+     *  3. read the order again and compare once more. Once the order has a status the core checkout
+     *     no longer rewrites it, so this read is final. A rewrite that landed between step 1 and
+     *     step 2 is caught here: the order is moved to the mismatch status (MISMATCH).
+     * The paid amount, currency and handle are stored in payment_custom_field after step 2.
+     */
+    public function confirmOrderPayment(int $order_id, array $invoice, int $status_id, string $note = ''): string {
+        $this->load->model('checkout/order');
+
+        $order_info = $this->model_checkout_order->getOrder($order_id);
+
+        // invoiceMatchesOrder() writes its own rejection log line.
+        if (empty($order_info) || !$this->invoiceMatchesOrder($order_info, $invoice)) {
+            return self::PAYMENT_REJECTED;
+        }
+
+
+        $this->model_checkout_order->addHistory($order_id, $status_id, $note, false);
+
+        $this->mergePaymentField($order_id, [
+            'paid_handle'   => (string)$invoice['handle'],
+            'paid_amount'   => (int)$invoice['amount'],
+            'paid_currency' => strtoupper((string)$invoice['currency']),
+        ]);
+
+        $order_info = $this->model_checkout_order->getOrder($order_id);
+
+        if (!empty($order_info) && $this->invoiceMatchesOrder($order_info, $invoice)) {
+            return self::PAYMENT_CONFIRMED;
+        }
+
+        $this->markPaymentMismatch($order_id, $order_info ?: [], $invoice);
+
+        return self::PAYMENT_MISMATCH;
+    }
+
+    /**
+     * The order changed after it was checked and was already given the paid status: take it out of
+     * the paid status again and tell the merchant, so nothing is shipped against a smaller payment.
+     */
+    private function markPaymentMismatch(int $order_id, array $order_info, array $invoice): void {
+        $expected = isset($order_info['total'], $order_info['currency_code'])
+            ? number_format((float)$this->currency->format((float)$order_info['total'], $order_info['currency_code'], (float)($order_info['currency_value'] ?? 0), false), 2, '.', '') . ' ' . $order_info['currency_code']
+            : 'n/a';
+        $paid = number_format((int)$invoice['amount'] / 100, 2, '.', '') . ' ' . strtoupper((string)$invoice['currency']);
+
+        $status_id = $this->getMismatchStatusId();
+
+        $this->logAlways(sprintf(
+            'Frisbii: PAYMENT MISMATCH for order %d (invoice handle "%s"): order changed during the confirmation, expected %s, paid %s; %s',
+            $order_id,
+            $this->logValue($invoice['handle'] ?? null),
+            $expected,
+            $paid,
+            $status_id ? 'order moved to status ' . $status_id : 'NO mismatch status configured, order status NOT changed'
+        ));
+
+        if (!$status_id) {
+            return;
+        }
+
+        $this->load->language('extension/frisbii/payment/reepay_checkout');
+        $note = $this->language->get('text_payment_mismatch_note');
+
+        // The extension ships en-gb only and OpenCart has no fallback language: in a store with
+        // another language get() returns the key, and this warning must stay readable.
+        if ($note === 'text_payment_mismatch_note') {
+            $note = 'Frisbii payment does not match the order: expected %s, paid %s. Do not ship this order before you have checked the payment.';
+        }
+
+        $this->model_checkout_order->addHistory($order_id, $status_id, sprintf($note, $expected, $paid), false);
+    }
+
+    /**
+     * Status for an order whose payment does not match: the setting, else the store's fraud status,
+     * else the plugin's cancelled status. Never a paid status (processing, complete or one of the
+     * plugin's paid statuses); 0 when no such status is configured.
+     */
+    private function getMismatchStatusId(): int {
+        $paid = array_map('intval', array_merge(
+            (array)$this->config->get('config_processing_status'),
+            (array)$this->config->get('config_complete_status'),
+            [
+                $this->config->get('payment_reepay_checkout_order_status_id'),
+                $this->config->get('payment_reepay_checkout_order_status_authorized_id'),
+                $this->config->get('payment_reepay_checkout_order_status_settled_id'),
+            ]
+        ));
+
+        foreach (['payment_reepay_checkout_order_status_mismatch_id', 'config_fraud_status_id', 'payment_reepay_checkout_order_status_cancelled_id'] as $key) {
+            $status_id = (int)$this->config->get($key);
+
+            if ($status_id > 0 && !in_array($status_id, $paid, true)) {
+                return $status_id;
+            }
+        }
+
+        return 0;
     }
 
     public function mergePaymentField(int $order_id, array $data): void {
